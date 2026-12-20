@@ -68,13 +68,13 @@ HOSTILE_CORPUS = {
     ),
     "link_stylesheet": (
         '<link rel="stylesheet" href="http://evil.example/x.css"><p>t</p>',
-        "navegacion",
+        "recurso_remoto",
     ),
     "link_prefetch_preconnect_icon": (
         '<link rel="prefetch" href="http://evil.example/1">'
         '<link rel="preconnect" href="http://evil.example">'
         '<link rel="icon" href="http://evil.example/i.ico"><p>t</p>',
-        "navegacion",
+        "recurso_remoto",
     ),
     "style_import": (
         '<style>@import url("http://evil.example/a.css"); p{color:red}</style><p>t</p>',

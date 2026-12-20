@@ -26,10 +26,19 @@ from scripts.common import process_runner
 from scripts.common.filenames import resolve_conflict, sanitize_filename
 from scripts.common.results import build_result, build_cancelled_result
 from scripts.eml.eml_html_safe import (
+    BLOCK_ACTIVE,
+    BLOCK_REMOTE,
+    BLOCK_SCRIPT,
     SanitizeResult,
     collect_cid_images,
     sanitize_email_html,
 )
+
+
+# Códigos que indican contenido externo real. El resto (meta, base, formularios,
+# atributos de evento, enlaces inseguros, cid sin resolver) se bloquea igual,
+# pero aparece en casi cualquier correo de Outlook y no justifica el aviso.
+REMOTE_BLOCK_CODES = frozenset({BLOCK_REMOTE, BLOCK_SCRIPT, BLOCK_ACTIVE})
 
 
 # -------------------------------------------------
@@ -370,6 +379,7 @@ class EmlOutcome:
     code: str | None             # ver CODE_*; None si no hay error
     output: Path | None
     blocked_total: int
+    remote_blocked: int          # solo códigos de REMOTE_BLOCK_CODES
     cid_resolved: int
     duration_s: float
 
@@ -460,6 +470,7 @@ def convert_one(
     """
     t0 = time.monotonic()
     blocked_total = 0
+    remote_blocked = 0
     cid_resolved = 0
 
     def outcome(status, code=None, output=None) -> EmlOutcome:
@@ -468,6 +479,7 @@ def convert_one(
             code=code,
             output=output,
             blocked_total=blocked_total,
+            remote_blocked=remote_blocked,
             cid_resolved=cid_resolved,
             duration_s=time.monotonic() - t0,
         )
@@ -494,6 +506,10 @@ def convert_one(
 
         if sanitized is not None:
             blocked_total = sum(sanitized.blocked.values())
+            remote_blocked = sum(
+                count for code, count in sanitized.blocked.items()
+                if code in REMOTE_BLOCK_CODES
+            )
             cid_resolved = sanitized.cid_resolved
 
         try:
@@ -604,7 +620,7 @@ def run(progress=None, is_cancelled=None):
         if outcome.status == STATUS_PROCESSED:
             procesados += 1
             imagenes += outcome.cid_resolved
-            if outcome.blocked_total > 0:
+            if outcome.remote_blocked > 0:
                 con_bloqueo += 1
         else:
             errores += 1
@@ -613,6 +629,7 @@ def run(progress=None, is_cancelled=None):
             f"[EML-A-PDF] Correo {i}/{total}: {outcome.status}"
             f" codigo={outcome.code or '-'}"
             f" bloqueados={outcome.blocked_total}"
+            f" remoto={outcome.remote_blocked}"
             f" cid={outcome.cid_resolved}"
             f" duracion={outcome.duration_s:.2f}s"
         )

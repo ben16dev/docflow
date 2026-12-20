@@ -400,8 +400,57 @@ def test_d_recuentos_del_saneador_en_el_resultado(fake, dirs):
     result = eml_a_pdf.convert_one(eml, out, "/fake/browser")
 
     assert result.blocked_total == 1
+    assert result.remote_blocked == 1
     assert result.cid_resolved == 1
     assert result.duration_s >= 0
+
+
+# -------------------------------------------------
+# A / B. El aviso solo cuenta contenido externo real
+# -------------------------------------------------
+OUTLOOK_HTML = """<html xmlns:o="urn:schemas-microsoft-com:office:office"><head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<meta name="Generator" content="Microsoft Word 15 (filtered medium)">
+<title>Reunión</title>
+<style><!--
+p.MsoNormal {margin:0cm; font-size:11.0pt; font-family:"Calibri",sans-serif;}
+--></style>
+</head><body lang="ES">
+<div class="WordSection1">
+<p class="MsoNormal">Hola,</p>
+<p class="MsoNormal">Adjunto el acta: <a href="https://intranet.example/acta">enlace</a></p>
+</div>
+</body></html>
+"""
+
+
+def test_a_correo_tipico_de_outlook_no_dispara_el_aviso(fake, run_env):
+    write_eml(run_env / "outlook.eml", make_msg(html=OUTLOOK_HTML))
+
+    outcome = eml_a_pdf.convert_one(run_env / "outlook.eml", run_env, "/fake/browser")
+    result = eml_a_pdf.run()
+
+    assert outcome.status == "procesado"
+    assert outcome.blocked_total > 0          # las <meta> sí se cuentan en el log
+    assert outcome.remote_blocked == 0
+    assert result["stats"]["correos_con_contenido_bloqueado"] == 0
+    assert result["message"] == "Proceso finalizado"
+
+
+def test_b_outlook_con_imagen_remota_dispara_el_aviso_en_singular(fake, run_env):
+    html = OUTLOOK_HTML.replace(
+        "<p class=\"MsoNormal\">Hola,</p>",
+        '<p class="MsoNormal">Hola,<img src="https://tracker.example/pixel.gif"></p>',
+    )
+    write_eml(run_env / "outlook.eml", make_msg(html=html))
+
+    outcome = eml_a_pdf.convert_one(run_env / "outlook.eml", run_env, "/fake/browser")
+    result = eml_a_pdf.run()
+
+    assert outcome.status == "procesado"
+    assert outcome.remote_blocked >= 1
+    assert result["stats"]["correos_con_contenido_bloqueado"] == 1
+    assert "En 1 correo se bloqueó contenido externo" in result["message"]
 
 
 # -------------------------------------------------

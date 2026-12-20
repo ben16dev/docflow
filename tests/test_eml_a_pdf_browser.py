@@ -370,3 +370,45 @@ def test_j_no_quedan_procesos_tras_un_timeout(browser, tmp_path):
         assert result.code == "render_timeout"
         assert list(out.iterdir()) == []
     _assert_no_leftover_processes()
+
+
+# -------------------------------------------------
+# K. Defensa en profundidad sin el proxy
+# -------------------------------------------------
+def test_k_saneador_y_csp_bastan_sin_proxy(browser, server, tmp_path):
+    """Defensa en profundidad: el saneador y la CSP bastan aunque una política corporativa anule el proxy."""
+    eml = make_hostile_eml(tmp_path, server.url)
+    with eml.open("rb") as f:
+        msg = BytesParser(policy=policy.default).parse(f)
+    document, sanitized = eml_a_pdf._build_document(msg)
+    assert sanitized is not None and sanitized.blocked
+
+    with tempfile.TemporaryDirectory(prefix="docflow_eml_") as work:
+        work_path = Path(work)
+        html_path = work_path / "mensaje.html"
+        html_path.write_text(document, encoding="utf-8")
+        out_pdf = work_path / "out.pdf"
+        cmd = [
+            flag for flag in eml_a_pdf._build_render_cmd(
+                browser, work_path / "profile", out_pdf, html_path
+            )
+            if not flag.startswith("--proxy-server=")
+            and not flag.startswith("--proxy-bypass-list=")
+        ]
+        assert not any("proxy" in flag for flag in cmd)
+
+        subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+        assert out_pdf.is_file() and out_pdf.stat().st_size > 0
+        with out_pdf.open("rb") as pdf:
+            assert pdf.read(5) == b"%PDF-"
+        with fitz.open(out_pdf) as doc:
+            assert doc.page_count >= 1
+
+    assert server.hits == 0, server.requests

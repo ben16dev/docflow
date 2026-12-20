@@ -84,7 +84,7 @@ _DROP_WITH_CONTENT = {
 # trataran como contenedores, un <embed> suelto se tragaría el resto del correo.
 _DROP_EMPTY = {
     "meta": BLOCK_NAVIGATION,
-    "link": BLOCK_NAVIGATION,
+    "link": BLOCK_REMOTE,  # stylesheet, prefetch e icon cargan recursos
     "base": BLOCK_NAVIGATION,
     "input": BLOCK_ACTIVE,
     "source": BLOCK_REMOTE,
