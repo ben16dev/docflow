@@ -3,27 +3,35 @@ SCRIPT_META = {
     "category": "CONVERSIÓN"
 }
  
-import re
 import html as html_lib
 import os
 import platform
-import tempfile
-import subprocess
 import shutil
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
- 
+
 from email import policy
 from email.parser import BytesParser
 from email.header import decode_header
- 
+
+import fitz  # PyMuPDF
+
 from config import get_ruta
-from ui.exceptions import CancelledByUser
 from logger import logger
- 
+
+from scripts.common import process_runner
 from scripts.common.filenames import resolve_conflict, sanitize_filename
 from scripts.common.results import build_result, build_cancelled_result
- 
- 
+from scripts.eml.eml_html_safe import (
+    SanitizeResult,
+    collect_cid_images,
+    sanitize_email_html,
+)
+
+
 # -------------------------------------------------
 # Chrome / Edge autodetect (multiplataforma)
 # -------------------------------------------------
@@ -115,30 +123,37 @@ def _browser_candidates_for_platform() -> list[Path]:
     return _linux_browser_candidates()
 
 
+def _browser_kind(path) -> str:
+    """Tipo de navegador deducido del nombre del ejecutable (sin ruta)."""
+    name = Path(str(path)).name.lower()
+    if "edge" in name:
+        return "edge"
+    if "chromium" in name:
+        return "chromium"
+    if "chrome" in name:
+        return "chrome"
+    return "desconocido"
+
+
 def _find_headless_browser() -> str:
     global _HEADLESS_BROWSER_CACHE
     if _HEADLESS_BROWSER_CACHE:
         return _HEADLESS_BROWSER_CACHE
 
-    checked: list[str] = []
     for candidate in _browser_candidates_for_platform():
-        candidate_str = str(candidate)
-        checked.append(candidate_str)
         if _is_executable(candidate):
-            _HEADLESS_BROWSER_CACHE = candidate_str
-            logger.info(f"[EML-A-PDF] Navegador detectado: {candidate_str}")
+            _HEADLESS_BROWSER_CACHE = str(candidate)
+            # Solo el tipo: la ruta puede contener el directorio personal.
+            logger.info(f"[EML-A-PDF] Navegador detectado: {_browser_kind(candidate)}")
             return _HEADLESS_BROWSER_CACHE
 
-    logger.error(
-        "[EML-A-PDF] Navegador no encontrado. Candidatos comprobados: "
-        + "; ".join(checked)
-    )
+    logger.error("[EML-A-PDF] Navegador no encontrado")
     raise RuntimeError(
         "No se encontró Google Chrome ni Microsoft Edge. "
         "Es necesario tener uno de ellos instalado para convertir EML a PDF."
     )
- 
- 
+
+
 # -------------------------------------------------
 # Utilidades MIME / HTML
 # -------------------------------------------------
@@ -172,26 +187,6 @@ def _sanitize_filename(name, max_length=150):
         max_len=max_length,
         fallback="correo"
     )
- 
- 
-def _force_utf8_html(html):
-    if not isinstance(html, str):
-        html = str(html)
- 
-    html = re.sub(
-        r'(?i)(<meta\s+charset\s*=\s*)([\'"]?)[^\'">\s]+(\2)',
-        r'\1"utf-8"',
-        html
-    )
- 
-    if "<head" not in html.lower():
-        html = (
-            '<!DOCTYPE html>'
-            '<html><head><meta charset="utf-8"></head>'
-            f'<body>{html}</body></html>'
-        )
- 
-    return html
  
  
 def _format_size(num_bytes):
@@ -254,47 +249,69 @@ def _build_attachments_html(adjuntos):
     )
  
  
-def _extract_html(msg):
-    subject = _decode_mime_header(msg.get("subject", "Sin asunto"))
-    sender = _decode_mime_header(msg.get("from", ""))
-    recipient = _decode_mime_header(msg.get("to", ""))
-    date = _decode_mime_header(msg.get("date", ""))
- 
+_CSP = (
+    "default-src 'none'; img-src data:; style-src 'unsafe-inline'; "
+    "base-uri 'none'; form-action 'none'"
+)
+
+# La CSP debe ser el PRIMER elemento de <head>.
+_DOCUMENT_PREFIX = (
+    "<!DOCTYPE html><html><head>"
+    f'<meta http-equiv="Content-Security-Policy" content="{_CSP}">'
+    '<meta charset="utf-8">'
+    "</head><body>"
+)
+_DOCUMENT_SUFFIX = "</body></html>"
+
+
+def _decode_part(part) -> str:
+    try:
+        payload = part.get_payload(decode=True) or b""
+    except Exception:
+        payload = b""
+
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="ignore")
+    except (LookupError, ValueError):
+        return payload.decode("utf-8", errors="ignore")
+
+
+def _extract_bodies(msg) -> tuple[str, str]:
+    """Devuelve (cuerpo_html, cuerpo_texto) del primer text/html y text/plain."""
     html_body = ""
     text_body = ""
- 
+
     if msg.is_multipart():
         for part in msg.walk():
             ctype = part.get_content_type()
- 
+
             # Los adjuntos no forman parte del cuerpo del correo.
             # Sin este filtro, un adjunto .html podía tomarse como cuerpo.
             if part.get_content_disposition() == "attachment":
                 continue
- 
-            payload = part.get_payload(decode=True) or b""
-            cs = part.get_content_charset() or "utf-8"
- 
+
             if ctype == "text/html" and not html_body:
-                html_body = payload.decode(cs, errors="ignore")
+                html_body = _decode_part(part)
             elif ctype == "text/plain" and not text_body:
-                text_body = payload.decode(cs, errors="ignore")
+                text_body = _decode_part(part)
+    elif msg.get_content_type() == "text/html":
+        html_body = _decode_part(msg)
     else:
-        payload = msg.get_payload(decode=True) or b""
-        cs = msg.get_content_charset() or "utf-8"
- 
-        if msg.get_content_type() == "text/html":
-            html_body = payload.decode(cs, errors="ignore")
-        else:
-            text_body = payload.decode(cs, errors="ignore")
- 
-    if not html_body:
-        html_body = f"<pre>{html_lib.escape(text_body) or '(Sin contenido)'}</pre>"
- 
-    adjuntos = _extract_attachments_info(msg)
-    adjuntos_html = _build_attachments_html(adjuntos)
- 
-    header = f"""
+        text_body = _decode_part(msg)
+
+    return html_body, text_body
+
+
+def _build_header_html(msg) -> str:
+    subject = _decode_mime_header(msg.get("subject", "Sin asunto"))
+    sender = _decode_mime_header(msg.get("from", ""))
+    recipient = _decode_mime_header(msg.get("to", ""))
+    date = _decode_mime_header(msg.get("date", ""))
+
+    adjuntos_html = _build_attachments_html(_extract_attachments_info(msg))
+
+    return f"""
     <div style="font-family:Arial;">
         <p><strong>Asunto:</strong> {html_lib.escape(subject)}</p>
         <p><strong>De:</strong> {html_lib.escape(sender)}</p>
@@ -304,106 +321,266 @@ def _extract_html(msg):
         <hr>
     </div>
     """
- 
-    return _force_utf8_html(header + html_body)
- 
- 
-def _render_pdf(chrome_exe: str, html_path: Path, pdf_path: Path) -> bool:
-    result = subprocess.run(
-        [
-            chrome_exe,
-            "--headless",
-            "--disable-gpu",
-            f"--print-to-pdf={str(pdf_path)}",
-            str(html_path),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return result.returncode == 0
- 
- 
+
+
+def _build_document(msg) -> tuple[str, SanitizeResult | None]:
+    """
+    Construye el documento HTML completo (CSP primero en <head>).
+
+    El cuerpo HTML pasa por el saneador; el cuerpo de solo texto va en un
+    <pre> escapado (sin saneador: SanitizeResult None).
+    """
+    html_body, text_body = _extract_bodies(msg)
+
+    sanitized: SanitizeResult | None = None
+    if html_body:
+        sanitized = sanitize_email_html(html_body, collect_cid_images(msg))
+        body = sanitized.html
+    else:
+        body = f"<pre>{html_lib.escape(text_body) or '(Sin contenido)'}</pre>"
+
+    document = _DOCUMENT_PREFIX + _build_header_html(msg) + body + _DOCUMENT_SUFFIX
+    return document, sanitized
+
+
+# -------------------------------------------------
+# Conversión de UN correo
+# -------------------------------------------------
+
+STATUS_PROCESSED = "procesado"
+STATUS_ERROR = "error"
+STATUS_CANCELLED = "cancelado"
+
+CODE_PARSE = "parse"
+CODE_RENDER_TIMEOUT = "render_timeout"
+CODE_RENDER_ERROR = "render_error"
+CODE_RENDER_START_FAILED = "render_start_failed"
+CODE_INVALID_PDF = "pdf_invalido"
+CODE_WRITE = "escritura"
+
+_TEMP_PREFIX = "docflow_eml_"
+_FINAL_TMP_PREFIX = ".docflow_tmp_"
+_CLEANUP_RETRIES = 5
+_CLEANUP_PAUSE_S = 0.2
+
+
+@dataclass(frozen=True)
+class EmlOutcome:
+    status: str                  # "procesado" | "error" | "cancelado"
+    code: str | None             # ver CODE_*; None si no hay error
+    output: Path | None
+    blocked_total: int
+    cid_resolved: int
+    duration_s: float
+
+
+def _build_render_cmd(browser: str, profile: Path, out_pdf: Path, html_path: Path) -> list[str]:
+    # No usar --no-sandbox ni --disable-javascript (esta última no funciona en
+    # headless): la defensa contra scripts es la CSP del documento.
+    return [
+        browser,
+        "--headless",
+        "--disable-gpu",
+        "--no-pdf-header-footer",
+        "--proxy-server=http://127.0.0.1:1",
+        "--proxy-bypass-list=<-loopback>",
+        f"--user-data-dir={profile}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-component-update",
+        f"--print-to-pdf={out_pdf}",
+        html_path.as_uri(),
+    ]
+
+
+def _is_valid_pdf(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        with path.open("rb") as f:
+            if f.read(5) != b"%PDF-":
+                return False
+        doc = fitz.open(str(path))
+        try:
+            return doc.page_count >= 1
+        finally:
+            doc.close()
+    except Exception:
+        return False
+
+
+def _remove_tree_tolerant(tmp: tempfile.TemporaryDirectory) -> None:
+    """Borra el temporal tolerando archivos bloqueados (Windows)."""
+    for _ in range(_CLEANUP_RETRIES):
+        try:
+            shutil.rmtree(tmp.name)
+            break
+        except FileNotFoundError:
+            break
+        except OSError:
+            time.sleep(_CLEANUP_PAUSE_S)
+    else:
+        shutil.rmtree(tmp.name, ignore_errors=True)
+
+    tmp.cleanup()
+
+
+def _promote_pdf(out_pdf: Path, output_dir: Path, stem: str) -> Path:
+    """Copia a un temporal oculto en el destino y lo mueve atómicamente."""
+    final = resolve_conflict(output_dir / f"{_sanitize_filename(stem)}.pdf", pattern="_v{i}")
+    staging = output_dir / f"{_FINAL_TMP_PREFIX}{uuid.uuid4().hex}.pdf"
+    try:
+        shutil.copyfile(out_pdf, staging)
+        os.replace(staging, final)
+    except BaseException:
+        try:
+            staging.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return final
+
+
+def convert_one(
+    eml_path: Path,
+    output_dir: Path,
+    browser: str,
+    *,
+    is_cancelled=None,
+    timeout_s: float = 60.0,
+) -> EmlOutcome:
+    """
+    Convierte un EML a PDF. No depende de config ni de la UI.
+
+    Garantía: si algo falla no se crea nada en ``output_dir``. Los logs solo
+    llevan tipos de excepción (nunca rutas, asuntos, URLs ni stderr).
+    """
+    t0 = time.monotonic()
+    blocked_total = 0
+    cid_resolved = 0
+
+    def outcome(status, code=None, output=None) -> EmlOutcome:
+        return EmlOutcome(
+            status=status,
+            code=code,
+            output=output,
+            blocked_total=blocked_total,
+            cid_resolved=cid_resolved,
+            duration_s=time.monotonic() - t0,
+        )
+
+    def fail(code, exc=None) -> EmlOutcome:
+        if exc is not None:
+            logger.error(f"[EML-A-PDF] Fallo ({code}): {type(exc).__name__}")
+        return outcome(STATUS_ERROR, code)
+
+    tmp = tempfile.TemporaryDirectory(prefix=_TEMP_PREFIX, ignore_cleanup_errors=True)
+    try:
+        work = Path(tmp.name)
+        html_path = work / "mensaje.html"
+        profile = work / "profile"
+        out_pdf = work / "out.pdf"
+
+        # 1. Parseo y documento seguro
+        try:
+            with Path(eml_path).open("rb") as f:
+                msg = BytesParser(policy=policy.default).parse(f)
+            document, sanitized = _build_document(msg)
+        except Exception as e:
+            return fail(CODE_PARSE, e)
+
+        if sanitized is not None:
+            blocked_total = sum(sanitized.blocked.values())
+            cid_resolved = sanitized.cid_resolved
+
+        try:
+            html_path.write_text(document, encoding="utf-8")
+        except Exception as e:
+            return fail(CODE_WRITE, e)
+
+        if is_cancelled is not None and is_cancelled():
+            return outcome(STATUS_CANCELLED)
+
+        # 2. Render
+        cmd = _build_render_cmd(browser, profile, out_pdf, html_path)
+        try:
+            result = process_runner.run_cancellable(
+                cmd, timeout_s=timeout_s, is_cancelled=is_cancelled
+            )
+        except Exception as e:
+            return fail(CODE_RENDER_ERROR, e)
+
+        if result.status == process_runner.STATUS_CANCELLED:
+            return outcome(STATUS_CANCELLED)
+        if result.status == process_runner.STATUS_TIMEOUT:
+            return fail(CODE_RENDER_TIMEOUT)
+        if result.status == process_runner.STATUS_START_FAILED:
+            return fail(CODE_RENDER_START_FAILED)
+        if result.status != process_runner.STATUS_OK:
+            return fail(CODE_RENDER_ERROR)
+
+        # 3. Validación antes de promover
+        if not _is_valid_pdf(out_pdf):
+            return fail(CODE_INVALID_PDF)
+
+        # 4. Promoción atómica
+        try:
+            final = _promote_pdf(out_pdf, Path(output_dir), Path(eml_path).stem)
+        except Exception as e:
+            return fail(CODE_WRITE, e)
+
+        return outcome(STATUS_PROCESSED, output=final)
+
+    finally:
+        _remove_tree_tolerant(tmp)
+
+
 # -------------------------------------------------
 # RUN
 # -------------------------------------------------
- 
+
+def _blocked_notice(count: int) -> str:
+    if count == 1:
+        head = "En 1 correo se bloqueó contenido externo"
+    else:
+        head = f"En {count} correos se bloqueó contenido externo"
+    return (
+        f"{head} (imágenes remotas, estilos o scripts). "
+        "Los PDF muestran solo el contenido incluido en el propio correo."
+    )
+
+
 def run(progress=None, is_cancelled=None):
- 
+
     ruta_raw = get_ruta("eml")
     if not ruta_raw:
         raise RuntimeError("No se ha seleccionado ninguna carpeta EML")
- 
+
     carpeta = Path(ruta_raw)
     if not carpeta.is_dir():
         raise RuntimeError("La ruta EML seleccionada no es válida")
- 
+
     emls = sorted(p for p in carpeta.iterdir() if p.suffix.lower() == ".eml")
     if not emls:
         raise RuntimeError("No se encontraron archivos EML en la carpeta")
- 
+
     output = carpeta / "PDF_email"
     output.mkdir(exist_ok=True)
- 
+
     chrome = _find_headless_browser()
- 
+
     total = len(emls)
     procesados = 0
     errores = 0
- 
+    con_bloqueo = 0
+    imagenes = 0
+
     logger.info(f"[EML-A-PDF] Procesando {total} EML(s)")
- 
-    try:
- 
-        for i, eml_path in enumerate(emls, start=1):
- 
-            if is_cancelled and is_cancelled():
-                raise CancelledByUser()
- 
-            html_path = None
- 
-            try:
-                with eml_path.open("rb") as f:
-                    msg = BytesParser(policy=policy.default).parse(f)
- 
-                html = _extract_html(msg)
- 
-                with tempfile.NamedTemporaryFile(
-                    delete=False,
-                    suffix=".html",
-                    mode="w",
-                    encoding="utf-8"
-                ) as tmp:
-                    tmp.write(html)
-                    html_path = Path(tmp.name)
- 
-                pdf_out = resolve_conflict(
-                    output / f"{_sanitize_filename(eml_path.stem)}.pdf",
-                    pattern="_v{i}"
-                )
- 
-                ok = _render_pdf(chrome, html_path, pdf_out)
- 
-                if ok and pdf_out.exists() and pdf_out.stat().st_size > 0:
-                    procesados += 1
-                else:
-                    errores += 1
- 
-            except Exception as e:
-                errores += 1
-                logger.error(f"[EML-A-PDF] Error en {eml_path.name}: {e}")
-                continue
- 
-            finally:
-                if html_path:
-                    try:
-                        html_path.unlink()
-                    except Exception:
-                        pass
- 
-            if progress:
-                progress(i, total)
- 
-    except CancelledByUser:
+
+    def cancelled_result():
         logger.info("[EML-A-PDF] Cancelado por usuario")
         return build_cancelled_result(
             output_dir=output,
@@ -411,18 +588,54 @@ def run(progress=None, is_cancelled=None):
             procesados=procesados,
             errores=errores,
         )
- 
+
+    for i, eml_path in enumerate(emls, start=1):
+
+        if is_cancelled and is_cancelled():
+            return cancelled_result()
+
+        outcome = convert_one(
+            eml_path, output, chrome, is_cancelled=is_cancelled
+        )
+
+        if outcome.status == STATUS_CANCELLED:
+            return cancelled_result()
+
+        if outcome.status == STATUS_PROCESSED:
+            procesados += 1
+            imagenes += outcome.cid_resolved
+            if outcome.blocked_total > 0:
+                con_bloqueo += 1
+        else:
+            errores += 1
+
+        logger.info(
+            f"[EML-A-PDF] Correo {i}/{total}: {outcome.status}"
+            f" codigo={outcome.code or '-'}"
+            f" bloqueados={outcome.blocked_total}"
+            f" cid={outcome.cid_resolved}"
+            f" duracion={outcome.duration_s:.2f}s"
+        )
+
+        if progress:
+            progress(i, total)
+
     logger.info(
         f"[EML-A-PDF] Finalizado. "
         f"Procesados: {procesados}. "
         f"Errores: {errores}"
     )
- 
+
+    message = "Proceso finalizado"
+    if con_bloqueo > 0:
+        message = f"{message}. {_blocked_notice(con_bloqueo)}"
+
     return build_result(
-        message="Proceso finalizado",
+        message=message,
         output_dir=output,
         total=total,
         procesados=procesados,
         errores=errores,
+        correos_con_contenido_bloqueado=con_bloqueo,
+        imagenes_incrustadas=imagenes,
     )
-
