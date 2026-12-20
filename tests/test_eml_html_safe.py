@@ -1,7 +1,9 @@
 import ast
 import base64
 import email
+import random
 import re
+import time
 from email import policy
 from email.message import EmailMessage
 from html.parser import HTMLParser
@@ -163,6 +165,188 @@ HOSTILE_CORPUS = {
         None,
     ),
 }
+
+HOSTILE_HTML_FIXTURES = [html for html, _ in HOSTILE_CORPUS.values()]
+
+_EXTRA_HOSTILE_HREF = [
+    f'<a href="{href}">t</a>'
+    for href in (
+        "file:///etc/passwd",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "/ruta/relativa",
+        "relativo.html",
+        "//evil.example/x",
+        "  javascript:alert(1)",
+        "\x01javascript:alert(1)",
+        "",
+    )
+]
+
+_EXTRA_HOSTILE_STYLE_ATTR = [
+    f'<div style="color:red;{style}">t</div>'
+    for style in (
+        "background:url(http://evil.example/a.png)",
+        "background:URL( 'http://evil.example/a.png' )",
+        "background:u\\72l(http://evil.example/a.png)",
+        "background:ur/* x */l(http://evil.example/a.png)",
+        "background:image-set('http://evil.example/a.png' 1x)",
+        "width:expression(alert(1))",
+        "behavior:url(evil.htc)",
+        "-moz-binding:url(http://evil.example/x.xml#a)",
+        "background:url(http://evil.example/a.png",
+    )
+]
+
+_EXTRA_HOSTILE_STYLE_TAG = [
+    f"<style>{css} .k{{color:blue}}</style><p>t</p>"
+    for css in (
+        "@import 'http://evil.example/a.css';",
+        "@IMPORT url(http://evil.example/a.css);",
+        "@im/* c */port 'http://evil.example/a.css';",
+        "@\\69mport 'http://evil.example/a.css';",
+        "@font-face { font-family: X; src: url(http://evil.example/f.woff) }",
+        "@FONT-FACE{src:URL(http://evil.example/f.woff)}",
+    )
+]
+
+_EXTRA_HOSTILE_IMG_SRC = [
+    f'<img src="{src}">'
+    for src in (
+        "http://evil.example/a.png",
+        "https://evil.example/a.png",
+        "//evil.example/a.png",
+        "file:///etc/passwd",
+        "relativa/a.png",
+        "",
+    )
+]
+
+BENIGN_HTML_FIXTURES = [
+    "<p>Canción del año: piñata, café &amp; té &lt;b&gt; a&nbsp;b</p>",
+    (
+        '<table cellpadding="2" width="100%"><tr>'
+        '<td colspan="2" bgcolor="#eeeeee" style="color:#ff0000;font-size:14px">Total</td>'
+        "</tr></table>"
+    ),
+    (
+        '<style>.titulo{color:#333;font-weight:bold}.caja{margin:0}</style>'
+        '<p class="titulo">Hola</p>'
+    ),
+    (
+        '<a href="https://ok.example/a?x=1&y=2">web</a> '
+        '<a href="MAILTO:ana@example.com">correo</a>'
+    ),
+    "linea 1<br>linea 2<br/>linea 3",
+    (
+        "<!DOCTYPE html><html><head><title>Asunto</title><meta charset='utf-8'></head>"
+        "<body><p>Cuerpo</p></body></html>"
+    ),
+    (
+        "<html><head><style>.a{color:red}</style></head><body><p class='a'>x</p></body></html>"
+    ),
+    "<o:p>texto <foo bar=1>dentro</foo></o:p>",
+    (
+        '<?xml version="1.0"?><!DOCTYPE html><!-- nota --><p>t</p>'
+        "<!--[if mso]><p>solo outlook</p><![endif]-->"
+    ),
+    '<p data-x="1" contenteditable="true" class="a">t</p>',
+    '<div style="scroll-behavior:smooth">t</div>',
+    '<a href="https://ok.example/" target="_blank" ping="https://evil.example/p" download>t</a>',
+    '<p title=\'x" onmouseover="alert(1)\'>t</p>',
+    '<style>.a:after{content:"</b>"}</style><p>t</p>',
+    "<b><i>x</b></i>",
+    "<div><p>abc",
+    "texto</div></b>fin",
+    '<p class="a" class="b">t</p>',
+    "<p>t</p>",
+    "",
+    "<",
+    "<<<>>>",
+    "<p",
+    '<a href="',
+    "&",
+    "\x00<p>t</p>",
+    "<!--",
+    "<![CDATA[x]",
+]
+
+def _assert_sanitized_output_invariants(html: str) -> None:
+    lowered = html.lower()
+    for forbidden in (
+        "<script", "<iframe", "<meta", "<base", "<link", "file:",
+    ):
+        assert forbidden not in lowered, forbidden
+
+    class Checker(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self._style_depth = 0
+
+        def _reject_css_network_refs(self, css: str) -> None:
+            low = css.lower()
+            if "url(" in low or "@import" in low:
+                raise AssertionError("referencia de red en CSS activo")
+
+        def handle_starttag(self, tag, attrs):
+            for name, value in attrs:
+                lowered_name = (name or "").lower()
+                if lowered_name.startswith("on"):
+                    raise AssertionError(f"atributo de evento en salida: {name}")
+                if lowered_name in ("srcset", "background", "ping", "download"):
+                    raise AssertionError(f"atributo prohibido en salida: {name}")
+                if lowered_name == "style":
+                    self._reject_css_network_refs(value or "")
+                if (tag or "").lower() == "img" and lowered_name == "src":
+                    src = (value or "").strip().lower()
+                    if src and not src.startswith("data:image/"):
+                        raise AssertionError("img con origen remoto o no permitido")
+                if (tag or "").lower() == "a" and lowered_name == "href":
+                    href = (value or "").strip().lower()
+                    if href.startswith("javascript:") or href.startswith("file:"):
+                        raise AssertionError("href no seguro en salida")
+
+            if (tag or "").lower() == "style":
+                self._style_depth += 1
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+
+        def handle_endtag(self, tag):
+            if (tag or "").lower() == "style":
+                self._style_depth = max(0, self._style_depth - 1)
+
+        def handle_data(self, data):
+            if self._style_depth:
+                self._reject_css_network_refs(data)
+
+    Checker().feed(html)
+    Checker().close()
+
+
+def _assert_sanitize_idempotent(html: str, cid_images: CidImages | None = None) -> None:
+    first = sanitize_email_html(html, cid_images)
+    second = sanitize_email_html(first.html)
+    assert second.html == first.html
+    assert second.blocked == {}
+
+
+def _fuzz_fragment_corpus() -> list[str]:
+    pool: list[str] = []
+    pool.extend(HOSTILE_HTML_FIXTURES)
+    pool.extend(_EXTRA_HOSTILE_HREF)
+    pool.extend(_EXTRA_HOSTILE_STYLE_ATTR)
+    pool.extend(_EXTRA_HOSTILE_STYLE_TAG)
+    pool.extend(_EXTRA_HOSTILE_IMG_SRC)
+    pool.extend(BENIGN_HTML_FIXTURES)
+
+    fragments: list[str] = []
+    for piece in pool:
+        fragments.append(piece)
+        if len(piece) > 1:
+            # Solo el prefijo: el sufijo suele empezar a mitad de etiqueta/CSS.
+            fragments.append(piece[: len(piece) // 2])
+    return fragments
 
 
 # -------------------------------------------------
@@ -726,3 +910,62 @@ def test_module_is_pure_logic():
     assert imported <= {
         "base64", "binascii", "email", "html", "re", "urllib", "dataclasses",
     }
+
+
+# -------------------------------------------------
+# F. Rendimiento, anidamiento, idempotencia y fuzz
+# -------------------------------------------------
+def test_mismatched_end_tags_sanitize_in_linear_time():
+    html = "<b>" * 200_000 + "</i>" * 200_000
+    started = time.perf_counter()
+    result = sanitize_email_html(html)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0, f"demasiado lento: {elapsed:.2f}s"
+    assert result.html.count("<b>") <= eml_html_safe.MAX_NESTING_DEPTH
+
+
+def test_nesting_depth_cap_preserves_text_and_closes_tags():
+    depth = 300
+    html = "<div>" * depth + "centro" + "</div>" * depth
+    result = sanitize_email_html(html)
+
+    assert "centro" in result.html
+    open_divs = result.html.count("<div>")
+    close_divs = result.html.count("</div>")
+    assert open_divs <= eml_html_safe.MAX_NESTING_DEPTH
+    assert open_divs == close_divs
+
+
+@pytest.mark.parametrize("html", HOSTILE_HTML_FIXTURES + _EXTRA_HOSTILE_HREF + _EXTRA_HOSTILE_STYLE_ATTR
+                         + _EXTRA_HOSTILE_STYLE_TAG + _EXTRA_HOSTILE_IMG_SRC + BENIGN_HTML_FIXTURES)
+def test_sanitize_is_idempotent(html):
+    _assert_sanitize_idempotent(html)
+
+
+def test_sanitize_is_idempotent_with_resolved_cid():
+    images = cids([(PNG_1X1, "image", "png", "<logo@example>")])
+    html = '<p>x</p><img src="cid:logo@example" alt="logo">'
+    _assert_sanitize_idempotent(html, images)
+
+
+def test_sanitize_is_idempotent_on_valid_data_uri_image():
+    uri = "data:image/png;base64," + base64.b64encode(PNG_1X1).decode()
+    _assert_sanitize_idempotent(f'<img src="{uri}">')
+
+
+def test_deterministic_fuzz_concatenations():
+    rng = random.Random(1234)
+    fragments = _fuzz_fragment_corpus()
+
+    for _ in range(500):
+        parts = [
+            rng.choice(fragments)
+            for _ in range(rng.randint(1, 8))
+        ]
+        html = "".join(parts)
+        first = sanitize_email_html(html)
+        second = sanitize_email_html(first.html)
+        assert second.html == first.html
+        assert second.blocked == {}
+        _assert_sanitized_output_invariants(first.html)

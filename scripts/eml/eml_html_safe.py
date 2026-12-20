@@ -32,6 +32,7 @@ from html.parser import HTMLParser
 # -------------------------------------------------
 MAX_IMAGE_BYTES = 5 * 1024 * 1024          # tope por imagen
 MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024   # tope total de imágenes por correo
+MAX_NESTING_DEPTH = 256                    # tope de etiquetas contenedor abiertas
 
 # Códigos de recuento admitidos en SanitizeResult.blocked
 BLOCK_REMOTE = "recurso_remoto"
@@ -397,6 +398,7 @@ class _SafeHTMLBuilder(HTMLParser):
         self._cid_images = cid_images.images if cid_images else {}
         self._out: list[str] = []
         self._open: list[str] = []          # pila de etiquetas abiertas emitidas
+        self._open_counts: dict[str, int] = {}
         self._skip_name: str | None = None  # etiqueta "con contenido" en curso
         self._skip_depth = 0
         self._style_buf: list[str] | None = None
@@ -408,11 +410,24 @@ class _SafeHTMLBuilder(HTMLParser):
         if count > 0:
             self.blocked[code] = self.blocked.get(code, 0) + count
 
+    def _push_open(self, tag: str) -> None:
+        self._open.append(tag)
+        self._open_counts[tag] = self._open_counts.get(tag, 0) + 1
+
+    def _pop_open(self) -> str:
+        tag = self._open.pop()
+        count = self._open_counts.get(tag, 0) - 1
+        if count <= 0:
+            self._open_counts.pop(tag, None)
+        else:
+            self._open_counts[tag] = count
+        return tag
+
     def result_html(self) -> str:
         # Un <style> sin cerrar se descarta (mejor perder contenido).
         self._style_buf = None
         while self._open:
-            self._out.append(f"</{self._open.pop()}>")
+            self._out.append(f"</{self._pop_open()}>")
         return "".join(self._out)
 
     # ---- eventos del parser ----
@@ -441,9 +456,9 @@ class _SafeHTMLBuilder(HTMLParser):
         if tag in _VOID_TAGS or tag not in _ALLOWED_TAGS:
             return
 
-        if tag in self._open:
+        if self._open_counts.get(tag, 0) > 0:
             while self._open:
-                top = self._open.pop()
+                top = self._pop_open()
                 self._out.append(f"</{top}>")
                 if top == tag:
                     break
@@ -503,10 +518,13 @@ class _SafeHTMLBuilder(HTMLParser):
             self._start_img(attrs)
             return
 
+        if tag not in _VOID_TAGS and len(self._open) >= MAX_NESTING_DEPTH:
+            return
+
         rendered = self._render_attrs(tag, attrs)
         self._out.append(f"<{tag}{rendered}>")
         if tag not in _VOID_TAGS:
-            self._open.append(tag)
+            self._push_open(tag)
 
     def _end_style(self) -> None:
         if self._style_buf is None:
