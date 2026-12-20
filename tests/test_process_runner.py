@@ -104,6 +104,27 @@ GRANDCHILD_SPAWNER = (
     "time.sleep(60)\n"
 )
 
+# El hijo lanza un nieto y sale con 0 sin esperarlo (POSIX: reparenting / grupo).
+ORPHAN_GRANDCHILD_ON_OK_EXIT = (
+    "import subprocess, sys\n"
+    "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+    "open(sys.argv[1], 'w').write(str(p.pid))\n"
+)
+
+GRANDCHILD_IGNORES_SIGTERM = (
+    "import signal, time\n"
+    "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    "time.sleep(60)\n"
+)
+
+ORPHAN_GRANDCHILD_SIGTERM_IGNORER = (
+    "import subprocess, sys\n"
+    "p = subprocess.Popen([sys.executable, '-c', "
+    + repr(GRANDCHILD_IGNORES_SIGTERM)
+    + "])\n"
+    "open(sys.argv[1], 'w').write(str(p.pid))\n"
+)
+
 
 # -------------------------------------------------
 # A. Códigos de salida
@@ -240,6 +261,81 @@ def test_unexpected_exception_in_callback_still_terminates_child(tmp_path, track
     assert child is not None
     tracked_pids.append(child)
     assert wait_until_dead(child), "el hijo sigue vivo tras la excepción"
+
+
+# -------------------------------------------------
+# D2. POSIX: descendientes tras salida normal del líder
+# -------------------------------------------------
+@pytest.mark.skipif(IS_WINDOWS, reason="garantía POSIX del grupo de procesos")
+def test_posix_orphan_grandchild_killed_after_parent_exits_ok(tmp_path, tracked_pids):
+    pid_file = tmp_path / "nieto.pid"
+
+    outcome = run_cancellable(
+        [sys.executable, "-c", ORPHAN_GRANDCHILD_ON_OK_EXIT, str(pid_file)],
+        timeout_s=30,
+    )
+
+    grandchild = read_pid(pid_file)
+    assert grandchild is not None, "el hijo no llegó a escribir el PID del nieto"
+    tracked_pids.append(grandchild)
+
+    assert outcome.status == "ok"
+    assert outcome.returncode == 0
+    assert wait_until_dead(grandchild), "el nieto sigue vivo tras salida ok del hijo"
+
+
+@pytest.mark.skipif(IS_WINDOWS, reason="garantía POSIX del grupo de procesos")
+def test_posix_sigterm_ignoring_grandchild_still_dies(tmp_path, tracked_pids):
+    pid_file = tmp_path / "nieto.pid"
+
+    started = time.monotonic()
+    outcome = run_cancellable(
+        [sys.executable, "-c", ORPHAN_GRANDCHILD_SIGTERM_IGNORER, str(pid_file)],
+        timeout_s=30,
+    )
+    elapsed = time.monotonic() - started
+
+    grandchild = read_pid(pid_file)
+    assert grandchild is not None
+    tracked_pids.append(grandchild)
+
+    assert outcome.status == "ok"
+    assert outcome.returncode == 0
+    assert elapsed < 6
+    assert wait_until_dead(grandchild), "el nieto resistente a SIGTERM sigue vivo"
+
+
+# -------------------------------------------------
+# Windows: respaldo si taskkill no termina el proceso
+# -------------------------------------------------
+@pytest.mark.skipif(not IS_WINDOWS, reason="comportamiento Windows")
+def test_windows_taskkill_failure_falls_back_to_proc_kill(monkeypatch):
+    killed = []
+
+    class FakeProc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            killed.append(True)
+
+        def wait(self, timeout=None):
+            return 0
+
+    proc = FakeProc()
+
+    def fake_run(*_args, **_kwargs):
+        class Result:
+            returncode = 1
+
+        return Result()
+
+    monkeypatch.setattr(process_runner.subprocess, "run", fake_run)
+    process_runner._terminate_windows_tree(proc)
+
+    assert killed == [True]
 
 
 # -------------------------------------------------

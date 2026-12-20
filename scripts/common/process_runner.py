@@ -14,6 +14,12 @@ Diseño:
 - Siempre se hace un ``wait()`` final del Popen (bloque ``finally``), incluso
   si salta una excepción inesperada (p. ej. en ``is_cancelled``).
 
+Garantía: en macOS/Linux, al volver ningún proceso del grupo sigue vivo,
+sea cual sea el resultado. Limitación en Windows: si el proceso principal sale
+por sí mismo, los descendientes que haya dejado no se pueden localizar con
+taskkill /T (sin Job Objects); se verifica con el navegador real en CI
+(sprint 10.3).
+
 Nota: el patrón de terminación se copia de ``scripts/pdf/ocr_pdf.py``;
 unificarlo queda como deuda técnica para S12/S13.
 """
@@ -83,6 +89,9 @@ def _terminate_windows_tree(proc: subprocess.Popen) -> None:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    if proc.poll() is None:
         try:
             proc.kill()
         except OSError:
@@ -118,10 +127,10 @@ def _terminate_posix_group(proc: subprocess.Popen) -> None:
         except ProcessLookupError:
             pass
 
-    # Esperar a que desaparezca TODO el grupo (no solo el líder).
+    # Esperar a que desaparezca TODO el grupo (aunque el líder ya haya salido).
     deadline = time.monotonic() + _TERM_WAIT_S
     while time.monotonic() < deadline:
-        if proc.poll() is not None and not _group_exists(pgid):
+        if not _group_exists(pgid):
             break
         time.sleep(_TERM_POLL_S)
     else:
@@ -142,11 +151,12 @@ def _terminate_posix_group(proc: subprocess.Popen) -> None:
 
 
 def _terminate_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
     if _is_windows():
-        _terminate_windows_tree(proc)
-    else:
+        if proc.poll() is None:
+            _terminate_windows_tree(proc)
+        return
+
+    if proc.poll() is None or _group_exists(proc.pid):
         _terminate_posix_group(proc)
 
 
@@ -193,6 +203,12 @@ def run_cancellable(
     errores de arranque (status "start_failed").
 
     Al agotar el timeout o cancelar se termina el ÁRBOL de procesos.
+
+    Garantía: en macOS/Linux, al volver ningún proceso del grupo sigue vivo,
+    sea cual sea el resultado. Limitación en Windows: si el proceso principal
+    sale por sí mismo, los descendientes que haya dejado no se pueden localizar
+    con taskkill /T (sin Job Objects); se verifica con el navegador real en CI
+    (sprint 10.3).
 
     ``stderr_tail`` puede contener rutas y URLs: NUNCA se registra en logs.
     """
