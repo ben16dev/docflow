@@ -220,8 +220,9 @@ def _extract_attachments_info(msg):
  
         filename = part.get_filename()
         disposition = part.get_content_disposition()
- 
-        if disposition != "attachment" and not filename:
+        has_cid = part.get("Content-ID") is not None
+
+        if disposition != "attachment" and not filename and not has_cid:
             continue
  
         try:
@@ -233,7 +234,7 @@ def _extract_attachments_info(msg):
             "nombre": _decode_mime_header(filename) or "(sin nombre)",
             "tipo": part.get_content_type(),
             "tamano": _format_size(len(payload)),
-            "inline": disposition == "inline",
+            "inline": disposition == "inline" or has_cid,
         })
  
     return adjuntos
@@ -381,6 +382,7 @@ class EmlOutcome:
     blocked_total: int
     remote_blocked: int          # solo códigos de REMOTE_BLOCK_CODES
     cid_resolved: int
+    cid_omitted: int
     duration_s: float
 
 
@@ -472,6 +474,7 @@ def convert_one(
     blocked_total = 0
     remote_blocked = 0
     cid_resolved = 0
+    cid_omitted = 0
 
     def outcome(status, code=None, output=None) -> EmlOutcome:
         return EmlOutcome(
@@ -481,6 +484,7 @@ def convert_one(
             blocked_total=blocked_total,
             remote_blocked=remote_blocked,
             cid_resolved=cid_resolved,
+            cid_omitted=cid_omitted,
             duration_s=time.monotonic() - t0,
         )
 
@@ -511,6 +515,7 @@ def convert_one(
                 if code in REMOTE_BLOCK_CODES
             )
             cid_resolved = sanitized.cid_resolved
+            cid_omitted = sanitized.cid_omitted
 
         try:
             html_path.write_text(document, encoding="utf-8")
@@ -558,6 +563,18 @@ def convert_one(
 # RUN
 # -------------------------------------------------
 
+def _cid_omitted_notice(count: int) -> str:
+    if count == 1:
+        return (
+            "1 imagen incrustada no se ha podido mostrar (tamaño o formato no admitido); "
+            "sigue listada como adjunto."
+        )
+    return (
+        f"{count} imágenes incrustadas no se han podido mostrar "
+        "(tamaño o formato no admitido); siguen listadas como adjuntos."
+    )
+
+
 def _blocked_notice(count: int) -> str:
     if count == 1:
         head = "En 1 correo se bloqueó contenido externo"
@@ -593,6 +610,7 @@ def run(progress=None, is_cancelled=None):
     errores = 0
     con_bloqueo = 0
     imagenes = 0
+    cid_omitidas_total = 0
 
     logger.info(f"[EML-A-PDF] Procesando {total} EML(s)")
 
@@ -620,6 +638,7 @@ def run(progress=None, is_cancelled=None):
         if outcome.status == STATUS_PROCESSED:
             procesados += 1
             imagenes += outcome.cid_resolved
+            cid_omitidas_total += outcome.cid_omitted
             if outcome.remote_blocked > 0:
                 con_bloqueo += 1
         else:
@@ -631,6 +650,7 @@ def run(progress=None, is_cancelled=None):
             f" bloqueados={outcome.blocked_total}"
             f" remoto={outcome.remote_blocked}"
             f" cid={outcome.cid_resolved}"
+            f" cid_omitidas={outcome.cid_omitted}"
             f" duracion={outcome.duration_s:.2f}s"
         )
 
@@ -644,8 +664,13 @@ def run(progress=None, is_cancelled=None):
     )
 
     message = "Proceso finalizado"
+    notices: list[str] = []
     if con_bloqueo > 0:
-        message = f"{message}. {_blocked_notice(con_bloqueo)}"
+        notices.append(_blocked_notice(con_bloqueo))
+    if cid_omitidas_total > 0:
+        notices.append(_cid_omitted_notice(cid_omitidas_total))
+    if notices:
+        message = f"{message}. {' '.join(notices)}"
 
     return build_result(
         message=message,
@@ -655,4 +680,5 @@ def run(progress=None, is_cancelled=None):
         errores=errores,
         correos_con_contenido_bloqueado=con_bloqueo,
         imagenes_incrustadas=imagenes,
+        imagenes_incrustadas_no_mostradas=cid_omitidas_total,
     )
