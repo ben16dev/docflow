@@ -346,7 +346,7 @@ Estado: Cerrada en desarrollo y validada en macOS.
 * MBOX y EML no aparecen como pestañas.
 * Las cinco herramientas de CONVERSIÓN están disponibles.
 * Herramientas MBOX/EML probadas manualmente.
-* Suite actual: 528 passed, 1 skipped.
+* Suite actual: 821 passed, 3 skipped.
 * Validación visual realizada en macOS.
 
 #### Pendiente multiplataforma
@@ -450,10 +450,10 @@ Estado: Parcialmente implementada.
 * Conservación de otros flags y atributos extendidos.
 * Censura fail-closed con verificación del resultado.
 * Limpieza de metadatos en censura.
+* EML→PDF: HTML no confiable (bloqueo de red y JS, timeout, cancelación).
 
 ### Pendiente
 
-* EML→PDF: HTML no confiable (bloqueo de red y JS, timeout, cancelación).
 * Censura: texto dentro de imágenes (OCR por página y censura encadenada).
 * Censura: importes con variantes de formato (1000,00 / 1.000,00).
 * Confirmación antes de modificar originales.
@@ -464,6 +464,7 @@ Estado: Parcialmente implementada.
 * Detección de archivos protegidos.
 * Verificación opcional mediante hash.
 * Política común de privacidad para logs.
+* Logs: el formato general incluye user=<usuario del sistema> en cada línea; revisar dentro de la política común de privacidad para logs.
 * Revisión de licencias de dependencias para distribución comercial.
 
 ## FASE 6 — PRUEBAS Y CALIDAD
@@ -472,7 +473,7 @@ Estado: En progreso.
 
 ### Implementado
 
-* Suite general con 528 passed, 1 skipped.
+* Suite general con 821 passed, 3 skipped.
 * Tests del núcleo OCR.
 * Tests de integración OCR.
 * Tests de selección múltiple.
@@ -507,6 +508,8 @@ Estado: En progreso.
 
 ### Pendiente
 
+* Arreglar el cuelgue intermitente por GC de objetos Tk en la suite (hoy mitigado con gc.collect en los módulos EML; solución: conftest.py).
+* Los tests escriben en el log real de la app; redirigir el logger a un archivo temporal durante los tests.
 * Más tests PDF.
 * Más tests MBOX.
 * Más tests EML.
@@ -669,8 +672,8 @@ Largo plazo.
 
 ### Alta
 
-1. Sprint 10 — EML→PDF seguro.
-2. Sprint 11 — OCR en Windows.
+1. Sprint 11 — OCR en Windows.
+2. Auditoría de la licencia de PyMuPDF (AGPL) frente a la licencia propietaria: bloquea la distribución.
 
 ### Media
 
@@ -681,8 +684,7 @@ Largo plazo.
 5. Mejoras del renombrado.
 6. Componentes reutilizables.
 7. Extracción inteligente de datos.
-8. Auditoría de licencias y dependencias.
-9. Firma y notarización de macOS.
+8. Firma y notarización de macOS.
 
 ### Baja
 
@@ -753,7 +755,7 @@ Estado: Cerrado en desarrollo y validado en macOS.
 * Tests de presencia de las herramientas migradas.
 * Tests de unicidad del registro.
 * Tests de executor correcto.
-* Suite completa: 528 passed, 1 skipped.
+* Suite completa: 821 passed, 3 skipped.
 * Imports validados.
 * Ausencia de referencias UI obsoletas verificada.
 * Arranque correcto.
@@ -797,14 +799,28 @@ Estado: Cerrado en desarrollo y validado en macOS.
 * Revalidación final del lote: un procesado sin archivo físico pasa a error.
 * Regla «Siendo X € lo pagado» (15 %/85 %) como casilla visible, activada por defecto; importe ilegible = error.
 * Mensajes en lenguaje llano con recuento de coincidencias y páginas, causas de error traducidas y nombres de PDFs fallidos (solo en el mensaje visible; los logs no contienen términos, nombres ni rutas).
-* Tests: suite 528 passed, 1 skipped.
+* Tests: suite 821 passed, 3 skipped.
 * Límites conocidos: no se censura texto dentro de imágenes (el resumen avisa del nº de páginas con imágenes); texto convertido en trazados vectoriales solo avisa; texto oculto sin término no se garantiza eliminado; los enlaces se eliminan, también los internos; el aplanado de formularios afecta a todo el documento; un término presente solo en el nombre u opciones de un campo y no en texto visible produce «omitido».
+
+## SPRINT 10 — EML→PDF SEGURO ✅
+
+Estado: cerrado y validado en macOS (prueba manual con Wi-Fi apagado) y en CI de Windows (Chrome y Edge). PR #4 y PR #5.
+
+* Saneador allowlist `scripts/eml/eml_html_safe.py`: reconstruye el HTML desde los eventos del parser; recuentos por código; límite de anidamiento de 256; tiempo lineal.
+* Imágenes incrustadas (cid:) como data:, verificadas por firma (PNG/JPEG/GIF/WebP, sin SVG); topes de 20 MB por imagen y 50 MB por correo; si una se rechaza, el PDF muestra una marca visible "[Imagen incrustada no mostrada: … — motivo]" y el mensaje final avisa. Las imágenes con Content-ID se marcan como "(insertado en el cuerpo)" en la lista de adjuntos.
+* Documento con CSP como primer elemento de <head> (default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none').
+* Chrome/Edge con proxy bloqueado y <-loopback>, --no-pdf-header-footer y perfil temporal; sin --no-sandbox.
+* Ejecutor común `scripts/common/process_runner.py`: timeout de 60 s por correo, cancelación, terminación del árbol de procesos, stderr a archivo temporal.
+* Salida fail-closed: PDF a temporal, validación con PyMuPDF y os.replace al destino; ante cualquier fallo no se crea ningún archivo.
+* Aviso al usuario solo cuando se bloquea contenido externo real (recurso remoto, script o elemento activo); <meta> no cuenta.
+* Logs solo con códigos, recuentos y duración: sin nombres, rutas, asuntos ni URLs.
+* Tests: saneador (idempotencia y fuzz), ejecutor, pipeline sin navegador e integración con navegador real (0 peticiones con y sin proxy, DOM comprobado con --dump-dom, sin procesos colgando). DOCFLOW_REQUIRE_BROWSER=1 en CI. Suite: 821 passed, 3 skipped.
+* Límites conocidos: las imágenes remotas no se muestran (decisión de privacidad); los adjuntos solo se listan; en Windows, los descendientes de un proceso principal que ya ha salido no se localizan con taskkill /T (validado en CI con Chrome y Edge sin procesos colgando).
 
 ## SIGUIENTE SPRINT RECOMENDADO
 
-1. **Sprint 10 — EML→PDF seguro** (HTML no confiable, bloqueo de red y JS, timeout, cancelación).
-2. **Sprint 11 — OCR en Windows** (antes planificado como Sprint 9).
-3. **Sprint 12 — Separación UI/lógica en herramientas pesadas** (extraer, rotar, optimizar, unir, limpiar numeración, renombrar PDFs por índice; no `ocr_pdf` ni MBOX).
-4. **Sprint 13+** — release gate (auditoría de licencias, incluida PyMuPDF AGPL frente a la licencia propietaria; firma y notarización), componentes comunes, Drag & Drop, PDF→Markdown, iconos.
+1. **Sprint 11 — OCR en Windows**.
+2. **Sprint 12 — Separación UI/lógica en herramientas pesadas** (extraer, rotar, optimizar, unir, limpiar numeración, renombrar PDFs por índice; no `ocr_pdf` ni MBOX); incluye unificar la terminación de procesos de ocr_pdf con process_runner.
+3. **Sprint 13+** — release gate (licencias, firma y notarización), componentes comunes, Drag & Drop, PDF→Markdown, iconos.
 
 Los fallos de privacidad se corrigen antes de ampliar la distribución.
