@@ -27,6 +27,7 @@ from scripts.eml import eml_a_pdf
 PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 )
+JPEG_HEADER = b"\xff\xd8\xff\xe0"
 
 
 # -------------------------------------------------
@@ -698,6 +699,34 @@ def test_g_cancelar_antes_de_empezar_no_lanza_nada(fake, run_env):
     assert result["message"] == "Cancelado"
     assert fake.calls == []
     assert list(Path(result["output_dir"]).iterdir()) == []
+
+
+def test_g_imagen_cid_grande_avisa_y_marca_adjunto_incrustado(fake, run_env):
+    big = JPEG_HEADER + b"\x00" * (21 * 1024 * 1024 - len(JPEG_HEADER))
+    msg = make_msg(html='<p>x</p><img src="cid:foto" alt="foto.jpg">')
+    msg.get_payload()[1].add_related(
+        big, "image", "jpeg", cid="<foto>", filename="foto.jpg",
+    )
+    eml_path = write_eml(run_env / "grande.eml", msg)
+    out = run_env / "PDF_email"
+    out.mkdir(exist_ok=True)
+
+    document, sanitized = eml_a_pdf._build_document(
+        BytesParser(policy=policy.default).parsebytes(eml_path.read_bytes())
+    )
+    assert sanitized is not None
+    assert sanitized.cid_omitted == 1
+    assert "(insertado en el cuerpo)" in document
+
+    outcome = eml_a_pdf.convert_one(eml_path, out, "/fake/browser")
+    assert outcome.cid_omitted == 1
+
+    result = eml_a_pdf.run()
+    assert result["stats"]["imagenes_incrustadas_no_mostradas"] == 1
+    assert (
+        "1 imagen incrustada no se ha podido mostrar (tamaño o formato no admitido)"
+        in result["message"]
+    )
 
 
 def test_g_errores_de_configuracion_conservan_su_contrato(monkeypatch, tmp_path):

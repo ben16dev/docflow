@@ -30,8 +30,8 @@ from html.parser import HTMLParser
 # -------------------------------------------------
 # Constantes
 # -------------------------------------------------
-MAX_IMAGE_BYTES = 5 * 1024 * 1024          # tope por imagen
-MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024   # tope total de imágenes por correo
+MAX_IMAGE_BYTES = 20 * 1024 * 1024          # tope por imagen
+MAX_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024   # tope total de imágenes por correo
 MAX_NESTING_DEPTH = 256                    # tope de etiquetas contenedor abiertas
 
 # Códigos de recuento admitidos en SanitizeResult.blocked
@@ -57,6 +57,12 @@ BLOCK_CODES = frozenset({
 REJECT_FORMAT = "formato"
 REJECT_SIZE = "tamano"
 REJECT_TOTAL = "total"
+
+_REJECT_REASON_LABEL = {
+    REJECT_FORMAT: "formato no admitido",
+    REJECT_SIZE: "demasiado grande",
+    REJECT_TOTAL: "límite total de imágenes",
+}
 
 # Etiquetas que se eliminan CON todo su contenido -> código de recuento (o None)
 _DROP_WITH_CONTENT = {
@@ -144,6 +150,7 @@ class CidImages:
     """
     images: dict[str, CidImage] = field(default_factory=dict)
     rejected: dict[str, int] = field(default_factory=dict)
+    rejected_cids: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -151,6 +158,7 @@ class SanitizeResult:
     html: str                      # FRAGMENTO de cuerpo (sin html/head/body)
     blocked: dict[str, int] = field(default_factory=dict)
     cid_resolved: int = 0
+    cid_omitted: int = 0
 
 
 # -------------------------------------------------
@@ -186,10 +194,12 @@ def collect_cid_images(msg: email.message.EmailMessage) -> CidImages:
     """
     images: dict[str, CidImage] = {}
     rejected: dict[str, int] = {}
+    rejected_cids: dict[str, str] = {}
     total_bytes = 0
 
-    def reject(reason: str) -> None:
+    def reject(cid_key: str, reason: str) -> None:
         rejected[reason] = rejected.get(reason, 0) + 1
+        rejected_cids.setdefault(cid_key, reason)
 
     for part in msg.walk():
         if part.is_multipart():
@@ -209,27 +219,27 @@ def collect_cid_images(msg: email.message.EmailMessage) -> CidImages:
             payload = None
 
         if not isinstance(payload, (bytes, bytearray)):
-            reject(REJECT_FORMAT)
+            reject(cid, REJECT_FORMAT)
             continue
 
         payload = bytes(payload)
         mime = _detect_image_mime(payload)
         if mime is None:
-            reject(REJECT_FORMAT)
+            reject(cid, REJECT_FORMAT)
             continue
 
         if len(payload) > MAX_IMAGE_BYTES:
-            reject(REJECT_SIZE)
+            reject(cid, REJECT_SIZE)
             continue
 
         if total_bytes + len(payload) > MAX_TOTAL_IMAGE_BYTES:
-            reject(REJECT_TOTAL)
+            reject(cid, REJECT_TOTAL)
             continue
 
         total_bytes += len(payload)
         images[cid] = CidImage(mime=mime, data=payload)
 
-    return CidImages(images=images, rejected=rejected)
+    return CidImages(images=images, rejected=rejected, rejected_cids=rejected_cids)
 
 
 # -------------------------------------------------
@@ -396,6 +406,7 @@ class _SafeHTMLBuilder(HTMLParser):
     def __init__(self, cid_images: CidImages | None):
         super().__init__(convert_charrefs=True)
         self._cid_images = cid_images.images if cid_images else {}
+        self._rejected_cids = cid_images.rejected_cids if cid_images else {}
         self._out: list[str] = []
         self._open: list[str] = []          # pila de etiquetas abiertas emitidas
         self._open_counts: dict[str, int] = {}
@@ -404,6 +415,7 @@ class _SafeHTMLBuilder(HTMLParser):
         self._style_buf: list[str] | None = None
         self.blocked: dict[str, int] = {}
         self.cid_resolved = 0
+        self.cid_omitted = 0
 
     # ---- utilidades ----
     def _block(self, code: str, count: int = 1) -> None:
@@ -583,12 +595,24 @@ class _SafeHTMLBuilder(HTMLParser):
 
         return "".join(parts)
 
+    def _emit_cid_omitted(self, alt: str, readable_reason: str) -> None:
+        label = alt.strip() or "sin nombre"
+        self._out.append(
+            '<span class="docflow-img-omitida">[Imagen incrustada no mostrada: '
+            f"{html_lib.escape(label, quote=False)} — "
+            f"{html_lib.escape(readable_reason, quote=False)}]</span>"
+        )
+        self.cid_omitted += 1
+
     def _start_img(self, attrs) -> None:
         src = None
+        alt = "sin nombre"
         for name, value in attrs:
-            if (name or "").lower() == "src":
+            lowered = (name or "").lower()
+            if lowered == "src":
                 src = "" if value is None else value
-                break
+            elif lowered == "alt" and value is not None:
+                alt = value
 
         # srcset/background/on* se cuentan aunque el img acabe eliminándose.
         rendered_attrs = self._render_attrs("img", [
@@ -598,7 +622,7 @@ class _SafeHTMLBuilder(HTMLParser):
         if src is None:
             return
 
-        image = self._resolve_img_src(src)
+        image = self._resolve_img_src(src, alt)
         if image is None:
             return
 
@@ -606,17 +630,24 @@ class _SafeHTMLBuilder(HTMLParser):
             f'<img src="{html_lib.escape(image.to_data_uri(), quote=True)}"{rendered_attrs}>'
         )
 
-    def _resolve_img_src(self, src: str) -> CidImage | None:
+    def _resolve_img_src(self, src: str, alt: str) -> CidImage | None:
         candidate = _CONTROL_RE.sub("", src).strip()
 
         if candidate[:4].lower() == "cid:":
             cid = _normalize_cid(urllib.parse.unquote(candidate[4:]))
             image = self._cid_images.get(cid)
-            if image is None:
+            if image is not None:
+                self.cid_resolved += 1
+                return image
+
+            reject_reason = self._rejected_cids.get(cid)
+            if reject_reason is None:
                 self._block(BLOCK_CID_UNRESOLVED)
-                return None
-            self.cid_resolved += 1
-            return image
+                readable = "no encontrada en el correo"
+            else:
+                readable = _REJECT_REASON_LABEL.get(reject_reason, reject_reason)
+            self._emit_cid_omitted(alt, readable)
+            return None
 
         if candidate[:5].lower() == "data:":
             # data: no sale de la propia página; si no es imagen válida se elimina.
@@ -647,4 +678,5 @@ def sanitize_email_html(
         html=builder.result_html(),
         blocked=dict(sorted(builder.blocked.items())),
         cid_resolved=builder.cid_resolved,
+        cid_omitted=builder.cid_omitted,
     )

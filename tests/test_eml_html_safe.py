@@ -26,7 +26,14 @@ from scripts.eml.eml_html_safe import (
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
-JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+JPEG_HEADER = b"\xff\xd8\xff\xe0"
+JPEG_BYTES = JPEG_HEADER + b"\x00" * 16
+
+
+def make_jpeg_bytes(size: int) -> bytes:
+    if size < len(JPEG_HEADER):
+        size = len(JPEG_HEADER)
+    return JPEG_HEADER + b"\x00" * (size - len(JPEG_HEADER))
 GIF_BYTES = b"GIF89a" + b"\x00" * 16
 WEBP_BYTES = b"RIFF\x1a\x00\x00\x00WEBPVP8 " + b"\x00" * 16
 SVG_BYTES = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
@@ -635,8 +642,11 @@ def test_part_declared_png_but_really_html_is_rejected():
 
     result = sanitize_email_html('<img src="cid:fake">', images)
     assert "<img" not in result.html
-    assert result.blocked == {"cid_no_resuelto": 1}
+    assert "docflow-img-omitida" in result.html
+    assert "formato no admitido" in result.html
+    assert result.blocked == {}
     assert result.cid_resolved == 0
+    assert result.cid_omitted == 1
 
 
 def test_svg_is_always_rejected():
@@ -690,21 +700,27 @@ def test_total_limit_is_enforced(monkeypatch):
 
 
 def test_limits_have_the_documented_values():
-    assert eml_html_safe.MAX_IMAGE_BYTES == 5 * 1024 * 1024
-    assert eml_html_safe.MAX_TOTAL_IMAGE_BYTES == 20 * 1024 * 1024
+    assert eml_html_safe.MAX_IMAGE_BYTES == 20 * 1024 * 1024
+    assert eml_html_safe.MAX_TOTAL_IMAGE_BYTES == 50 * 1024 * 1024
 
 
 def test_unresolved_cid_is_removed_and_counted():
     result = sanitize_email_html('<p>antes</p><img src="cid:no-existe"><p>despues</p>')
 
-    assert result.html == "<p>antes</p><p>despues</p>"
+    assert "<img" not in result.html
+    assert "no encontrada en el correo" in result.html
+    assert result.html.startswith("<p>antes</p><span class=")
+    assert result.html.endswith("</span><p>despues</p>")
     assert result.blocked == {"cid_no_resuelto": 1}
     assert result.cid_resolved == 0
+    assert result.cid_omitted == 1
 
 
 def test_cid_without_images_object_is_unresolved():
     result = sanitize_email_html('<img src="cid:a">', None)
     assert result.blocked == {"cid_no_resuelto": 1}
+    assert result.cid_omitted == 1
+    assert "no encontrada en el correo" in result.html
 
 
 def test_parts_without_content_id_are_ignored():
@@ -759,6 +775,71 @@ def test_other_image_sources_are_removed_as_remote(src):
     result = sanitize_email_html(f'<img src="{src}">')
     assert "<img" not in result.html
     assert result.blocked == {"recurso_remoto": 1}
+    assert result.cid_omitted == 0
+
+
+def test_cid_jpeg_de_siete_mb_se_muestra_como_data_uri():
+    data = make_jpeg_bytes(7 * 1024 * 1024)
+    images = cids([(data, "image", "jpeg", "<foto@x>")])
+    result = sanitize_email_html('<img src="cid:foto@x" alt="firma">', images)
+
+    assert result.cid_resolved == 1
+    assert result.cid_omitted == 0
+    assert 'src="data:image/jpeg;base64,' in result.html
+
+
+def test_cid_jpeg_de_veintiun_mb_muestra_marca_de_omision():
+    data = make_jpeg_bytes(21 * 1024 * 1024)
+    images = cids([(data, "image", "jpeg", "<foto>")])
+    result = sanitize_email_html('<img src="cid:foto" alt="foto.jpg">', images)
+
+    assert "<img" not in result.html
+    assert (
+        "[Imagen incrustada no mostrada: foto.jpg — demasiado grande]"
+        in result.html
+    )
+    assert result.cid_omitted == 1
+    assert images.rejected_cids.get("foto") == "tamano"
+
+
+def test_cid_svg_rechazado_muestra_formato_no_admitido():
+    images = cids([(SVG_BYTES, "image", "svg+xml", "<vec>")])
+    result = sanitize_email_html('<img src="cid:vec" alt="vector">', images)
+
+    assert "formato no admitido" in result.html
+    assert result.cid_omitted == 1
+
+
+def test_cid_inexistente_muestra_no_encontrada():
+    images = cids([])
+    result = sanitize_email_html('<img src="cid:ausente" alt="x">', images)
+
+    assert "no encontrada en el correo" in result.html
+    assert result.blocked == {"cid_no_resuelto": 1}
+    assert result.cid_omitted == 1
+
+
+def test_marca_omision_escapa_alt_hostil():
+    images = cids([(SVG_BYTES, "image", "png", "<x>")])
+    result = sanitize_email_html(
+        '<img src="cid:x" alt="<script>x</script>">',
+        images,
+    )
+
+    assert "<script>" not in result.html
+    assert "&lt;script&gt;x&lt;/script&gt;" in result.html
+    assert result.cid_omitted == 1
+
+
+def test_marca_omision_es_idempotente():
+    images = cids([(make_jpeg_bytes(21 * 1024 * 1024), "image", "jpeg", "<big>")])
+    html = '<img src="cid:big" alt="foto.jpg">'
+    first = sanitize_email_html(html, images)
+    second = sanitize_email_html(first.html)
+
+    assert second.html == first.html
+    assert second.blocked == {}
+    assert second.cid_omitted == 0
 
 
 # -------------------------------------------------
